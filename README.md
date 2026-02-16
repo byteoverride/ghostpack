@@ -16,9 +16,7 @@
 ### Using Go Install (Recommended).
 
 ```bash
-git clone https://github.com/byteoverride/ghostpack.git
-cd ghostpack
-go build -o ghostpack
+go install github.com/byteoverride/ghostpack@latest 
 ```
 
 ## Usage
@@ -28,14 +26,14 @@ GhostPack reads a list of subdomains from `stdin` and outputs results to `stdout
 ### Basic Scan
 
 ```bash
-cat subdomains.txt | ./ghostpack
+cat subdomains.txt | ghostpack
 ```
 
 ### Advanced Usage
 
 ```bash
 # Scan with 50 concurrent workers and custom headers
-cat subdomains.txt | ./ghostpack -w 50 -H "Authorization: Bearer <token>" -H "Cookie: session=123"
+cat subdomains.txt | ghostpack -w 50 -H "Authorization: Bearer <token>" -H "Cookie: session=123"
 ```
 
 ### Options
