@@ -13,9 +13,7 @@
 
 ## Installation
 
-### From Source
-
-Ensure you have Go installed (1.21+ recommended).
+### Using Go Install (Recommended).
 
 ```bash
 git clone https://github.com/byteoverride/ghostpack.git
