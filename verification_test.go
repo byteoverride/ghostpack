@@ -67,7 +67,7 @@ func TestGhostPackCore(t *testing.T) {
 
 	// Use a real client for local server probing
 	probeClient := &http.Client{}
-	found, err := ProbeDomain(ts.URL, probeClient)
+	found, err := ProbeDomain(ts.URL, probeClient, nil)
 	if err != nil {
 		t.Fatalf("ProbeDomain failed: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestProtocolDefault(t *testing.T) {
 		Transport: &MockTransport{RoundTripFunc: mockTransport},
 	}
 
-	ProbeDomain("example.com", client)
+	ProbeDomain("example.com", client, nil)
 
 	if len(params) == 0 {
 		t.Fatal("No requests made")

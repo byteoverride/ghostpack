@@ -1,0 +1,2 @@
+add -u tag for a single url
+verbose mode

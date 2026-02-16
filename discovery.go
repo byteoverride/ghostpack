@@ -33,8 +33,11 @@ type DiscoveredFile struct {
 	Type    string // "json" or "lock"
 }
 
+// LogFunc is a function for verbose logging
+type LogFunc func(string, ...interface{})
+
 // ProbeDomain scans a domain for dependency files
-func ProbeDomain(domain string, client *http.Client) ([]DiscoveredFile, error) {
+func ProbeDomain(domain string, client *http.Client, log LogFunc) ([]DiscoveredFile, error) {
 	var foundFiles []DiscoveredFile
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -64,6 +67,8 @@ func ProbeDomain(domain string, client *http.Client) ([]DiscoveredFile, error) {
 				})
 				foundPackageJSON = true
 				mu.Unlock()
+			} else if log != nil {
+				log("[DEBUG] Failed to fetch %s: %v", url, err)
 			}
 		}(path)
 	}
@@ -89,6 +94,8 @@ func ProbeDomain(domain string, client *http.Client) ([]DiscoveredFile, error) {
 						Type:    fileType,
 					})
 					mu.Unlock()
+				} else if log != nil {
+					log("[DEBUG] Failed to fetch %s: %v", url, err)
 				}
 			}(path)
 		}

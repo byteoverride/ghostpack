@@ -33,7 +33,10 @@ cat subdomains.txt | ghostpack
 
 ```bash
 # Scan with 50 concurrent workers and custom headers
-cat subdomains.txt | ghostpack -w 50 -H "Authorization: Bearer <token>" -H "Cookie: session=123"
+cat subdomains.txt | ./ghostpack -w 50 -H "Authorization: Bearer <token>" -H "Cookie: session=123"
+
+# Scan a single target with verbose output
+./ghostpack -u https://example.com -v
 ```
 
 ### Options
@@ -41,6 +44,8 @@ cat subdomains.txt | ghostpack -w 50 -H "Authorization: Bearer <token>" -H "Cook
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-w` | Number of concurrent workers | 20 |
+| `-u` | Single target URL/Domain to scan | None |
+| `-v` | Enable verbose output | False |
 | `-H` | Custom header (can be used multiple times) | None |
 
 ## Output Format

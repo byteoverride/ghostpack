@@ -30,11 +30,14 @@ func main() {
 	// CLI Flags
 	var headers headerFlags
 	concurrency := flag.Int("w", 20, "Number of concurrent workers")
+	singleTarget := flag.String("u", "", "Single target URL/Domain to scan")
+	verbose := flag.Bool("v", false, "Enable verbose output")
 	flag.Var(&headers, "H", "Custom header (can be used multiple times, e.g. -H 'Authorization: Token')")
 
 	// Custom Usage
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: cat domains.txt | ghostpack [options]\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: cat domains.txt | ghostpack [options]\n")
+		fmt.Fprintf(os.Stderr, "       ghostpack -u https://target.com [options]\n\n")
 		fmt.Fprintf(os.Stderr, "GhostPack - Dependency Confusion Scanner\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
@@ -44,25 +47,30 @@ func main() {
 
 	flag.Parse()
 
-	// Input reading (stdin)
-	stat, _ := os.Stdin.Stat()
-	if (stat.Mode() & os.ModeCharDevice) != 0 {
-		// Stdin is a terminal, meaning no input piped
-		flag.Usage()
-		os.Exit(0)
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
+	// Input reading
 	var domains []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line != "" {
-			domains = append(domains, line)
+
+	if *singleTarget != "" {
+		domains = append(domains, *singleTarget)
+	} else {
+		stat, _ := os.Stdin.Stat()
+		if (stat.Mode() & os.ModeCharDevice) != 0 {
+			// Stdin is a terminal, meaning no input piped and no -u flag
+			flag.Usage()
+			os.Exit(0)
+		}
+
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line != "" {
+				domains = append(domains, line)
+			}
 		}
 	}
 
 	if len(domains) == 0 {
-		fmt.Println("No domains provided via stdin.")
+		fmt.Println("No domains provided.")
 		os.Exit(1)
 	}
 
@@ -116,13 +124,21 @@ func main() {
 
 	var wg sync.WaitGroup
 
+	// Logger
+	var log LogFunc
+	if *verbose {
+		log = func(format string, a ...interface{}) {
+			fmt.Printf(format+"\n", a...)
+		}
+	}
+
 	// Launch workers
 	for i := 0; i < *concurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for domain := range domainChan {
-				processDomain(domain, scanClient, analysisClient, red, green, yellow, cyan)
+				processDomain(domain, scanClient, analysisClient, log, red, green, yellow, cyan)
 			}
 		}()
 	}
@@ -168,9 +184,9 @@ func (t *TransportWithHeaders) RoundTrip(req *http.Request) (*http.Response, err
 	return t.Wrapped.RoundTrip(r2)
 }
 
-func processDomain(domain string, scanClient, analysisClient *http.Client, red, green, yellow, cyan func(a ...interface{}) string) {
+func processDomain(domain string, scanClient, analysisClient *http.Client, log LogFunc, red, green, yellow, cyan func(a ...interface{}) string) {
 	// Use scanClient for probing (sends headers)
-	files, err := ProbeDomain(domain, scanClient)
+	files, err := ProbeDomain(domain, scanClient, log)
 	if err != nil {
 		return
 	}
