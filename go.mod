@@ -1,4 +1,4 @@
-module ghostpack
+module github.com/byteoverride/ghostpack
 
 go 1.25.6
 
