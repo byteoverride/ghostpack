@@ -3,9 +3,11 @@ package main
 import (
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // List of paths to check for dependency files
@@ -56,6 +58,10 @@ func ProbeDomain(domain string, client *http.Client, log LogFunc) ([]DiscoveredF
 		wg.Add(1)
 		go func(p string) {
 			defer wg.Done()
+
+			// Jitter
+			time.Sleep(time.Duration(rand.Intn(100)+50) * time.Millisecond)
+
 			url := domain + p
 			content, err := fetchFile(client, url)
 			if err == nil {
@@ -80,6 +86,10 @@ func ProbeDomain(domain string, client *http.Client, log LogFunc) ([]DiscoveredF
 			wg.Add(1)
 			go func(p string) {
 				defer wg.Done()
+
+				// Jitter
+				time.Sleep(time.Duration(rand.Intn(100)+50) * time.Millisecond)
+
 				url := domain + p
 				content, err := fetchFile(client, url)
 				if err == nil {

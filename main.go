@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"net/http"
@@ -55,14 +56,13 @@ func main() {
 	} else {
 		stat, _ := os.Stdin.Stat()
 		if (stat.Mode() & os.ModeCharDevice) != 0 {
-			// Stdin is a terminal, meaning no input piped and no -u flag
 			flag.Usage()
 			os.Exit(0)
 		}
 
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
-			line := scanner.Text()
+			line := strings.TrimSpace(scanner.Text())
 			if line != "" {
 				domains = append(domains, line)
 			}
@@ -83,46 +83,29 @@ func main() {
 	fmt.Printf("GhostPack started. Scanning %d domains with %d workers...\n", len(domains), *concurrency)
 
 	// HTTP Clients setup
-	baseTransport := http.DefaultTransport
-
-	// Global semaphore
-	sem := make(chan struct{}, *concurrency)
-
-	// Transport with Semaphore logic
-	semTransport := &TransportWithSemaphore{
-		Wrapped: baseTransport,
-		Sem:     sem,
+	baseTransport := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 	}
 
-	// Analysis Client (Clean, for NPM registry)
+	// Analysis Client (Clean)
 	analysisClient := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: semTransport,
+		Timeout:   10 * time.Second,
+		Transport: baseTransport,
 	}
 
-	// Scan Client (With Headers, for target domains)
-	// We need another wrapper for headers? Or just use a Transport that adds headers AND uses the semaphore.
-	// Order: Client -> HeaderTransport -> SemaphoreTransport -> Network
-	// This way headers are added, then we wait for semaphore.
-
+	// Scan Client (With Headers)
+	// Note: We need a fresh transport for headers that wraps the base transport
+	// But `TransportWithHeaders` wraps `http.RoundTripper`.
 	scanTransport := &TransportWithHeaders{
-		Wrapped: semTransport, // Chain: Headers -> Semaphore -> Base
+		Wrapped: baseTransport,
 		Headers: headers,
 	}
 
 	scanClient := &http.Client{
-		Timeout:   5 * time.Second,
+		Timeout:   10 * time.Second,
 		Transport: scanTransport,
 	}
-
-	// Worker Pool
-	domainChan := make(chan string, len(domains))
-	for _, d := range domains {
-		domainChan <- d
-	}
-	close(domainChan)
-
-	var wg sync.WaitGroup
 
 	// Logger
 	var log LogFunc
@@ -132,30 +115,46 @@ func main() {
 		}
 	}
 
-	// Launch workers
+	// Worker Pool Implementation
+	jobs := make(chan string, len(domains))
+	results := make(chan string, len(domains)) // Buffer to avoid blocking workers if writer is slow
+	var wg sync.WaitGroup
+
+	// Start Workers
 	for i := 0; i < *concurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for domain := range domainChan {
-				processDomain(domain, scanClient, analysisClient, log, red, green, yellow, cyan)
+			for domain := range jobs {
+				output := processDomain(domain, scanClient, analysisClient, log, red, green, yellow, cyan)
+				if output != "" {
+					results <- output
+				}
 			}
 		}()
 	}
 
+	// Start Writer (Single goroutine for thread-safe output)
+	done := make(chan struct{})
+	go func() {
+		for msg := range results {
+			fmt.Print(msg)
+		}
+		close(done)
+	}()
+
+	// Push jobs directly (since we have all domains in memory)
+	for _, d := range domains {
+		jobs <- d
+	}
+	close(jobs)
+
+	// Wait for workers
 	wg.Wait()
-}
+	close(results)
 
-// TransportWithSemaphore limits concurrency
-type TransportWithSemaphore struct {
-	Wrapped http.RoundTripper
-	Sem     chan struct{}
-}
-
-func (t *TransportWithSemaphore) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.Sem <- struct{}{}
-	defer func() { <-t.Sem }()
-	return t.Wrapped.RoundTrip(req)
+	// Wait for writer
+	<-done
 }
 
 // TransportWithHeaders adds custom headers
@@ -165,7 +164,6 @@ type TransportWithHeaders struct {
 }
 
 func (t *TransportWithHeaders) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Clone request to avoid data races or mutating original if retries happen (though here we build fresh requests)
 	r2 := new(http.Request)
 	*r2 = *req
 	r2.Header = make(http.Header, len(req.Header))
@@ -173,7 +171,6 @@ func (t *TransportWithHeaders) RoundTrip(req *http.Request) (*http.Response, err
 		r2.Header[k] = append([]string(nil), s...)
 	}
 
-	// Add custom headers
 	for _, h := range t.Headers {
 		parts := strings.SplitN(h, ":", 2)
 		if len(parts) == 2 {
@@ -184,11 +181,13 @@ func (t *TransportWithHeaders) RoundTrip(req *http.Request) (*http.Response, err
 	return t.Wrapped.RoundTrip(r2)
 }
 
-func processDomain(domain string, scanClient, analysisClient *http.Client, log LogFunc, red, green, yellow, cyan func(a ...interface{}) string) {
-	// Use scanClient for probing (sends headers)
+// processDomain now returns a string instead of printing directly
+func processDomain(domain string, scanClient, analysisClient *http.Client, log LogFunc, red, green, yellow, cyan func(a ...interface{}) string) string {
+	var sb strings.Builder
+
 	files, err := ProbeDomain(domain, scanClient, log)
 	if err != nil {
-		return
+		return ""
 	}
 
 	analyzedPackages := make(map[string]bool)
@@ -207,16 +206,14 @@ func processDomain(domain string, scanClient, analysisClient *http.Client, log L
 			continue
 		}
 
-		fmt.Printf("%s %s | Found %s\n", green("[FOUND]"), domain, file.URL)
+		sb.WriteString(fmt.Sprintf("%s %s | Found %s\n", green("[FOUND]"), domain, file.URL))
 
 		for _, pkg := range packages {
-			// Deduplicate analysis per domain scan
 			if active, exists := analyzedPackages[pkg]; exists && active {
 				continue
 			}
 			analyzedPackages[pkg] = true
 
-			// Use analysisClient for checking NPM (no headers)
 			result := CheckPackage(analysisClient, pkg)
 
 			if result.Status == "VULNERABLE" {
@@ -224,23 +221,24 @@ func processDomain(domain string, scanClient, analysisClient *http.Client, log L
 				if result.IsScoped {
 					prefix = red("[!!! SCOPED !!!] ")
 				}
-				fmt.Printf("%s%s %s | %s | Package: %s\n",
+				sb.WriteString(fmt.Sprintf("%s%s %s | %s | Package: %s\n",
 					prefix,
 					red("[VULNERABLE]"),
 					domain,
 					file.URL,
 					red(pkg),
-				)
+				))
 			} else if result.Status == "SAFE" {
 				if result.IsScoped {
-					fmt.Printf("%s %s | %s | Package: %s\n",
+					sb.WriteString(fmt.Sprintf("%s %s | %s | Package: %s\n",
 						green("[SAFE]"),
 						domain,
 						file.URL,
 						pkg,
-					)
+					))
 				}
 			}
 		}
 	}
+	return sb.String()
 }
