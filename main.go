@@ -6,16 +6,16 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
-	"sync"
-	"time"
-
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/fatih/color"
 )
 
-// Array flags for multiple headers
 type headerFlags []string
 
 func (h *headerFlags) String() string {
@@ -28,136 +28,238 @@ func (h *headerFlags) Set(value string) error {
 }
 
 func main() {
-	// CLI Flags
 	var headers headerFlags
 	concurrency := flag.Int("w", 20, "Number of concurrent workers")
 	singleTarget := flag.String("u", "", "Single target URL/Domain to scan")
 	verbose := flag.Bool("v", false, "Enable verbose output")
+	registry := flag.String("registry", DefaultRegistryURL, "NPM registry URL")
+	scheme := flag.String("scheme", "", "Force URL scheme (http or https)")
+	fileInput := flag.String("f", "", "Read domains from file")
+	outputFile := flag.String("o", "", "Write output to file")
+	jsonOutput := flag.Bool("json", false, "Output as JSON")
+	jsonlOutput := flag.Bool("jsonl", false, "Output as JSON Lines")
+	csvOutput := flag.Bool("csv", false, "Output as CSV")
+	vulnOnly := flag.Bool("vulnerable-only", false, "Only show vulnerable packages")
+	proxyURL := flag.String("proxy", "", "HTTP/SOCKS5 proxy URL")
+	timeout := flag.Duration("timeout", 10*time.Second, "HTTP request timeout")
+	ecosystemFlag := flag.String("ecosystem", "", "Comma-separated ecosystems to scan (default: all)")
 	flag.Var(&headers, "H", "Custom header (can be used multiple times, e.g. -H 'Authorization: Token')")
 
-	// Custom Usage
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: cat domains.txt | ghostpack [options]\n")
-		fmt.Fprintf(os.Stderr, "       ghostpack -u https://target.com [options]\n\n")
+		fmt.Fprintf(os.Stderr, "       ghostpack -u https://target.com [options]\n")
+		fmt.Fprintf(os.Stderr, "       ghostpack -f domains.txt [options]\n\n")
 		fmt.Fprintf(os.Stderr, "GhostPack - Dependency Confusion Scanner\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nExample:\n")
+		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  cat domains.txt | ghostpack -w 50 -H \"Cookie: session=123\"\n")
+		fmt.Fprintf(os.Stderr, "  ghostpack -f domains.txt --json -o results.json\n")
+		fmt.Fprintf(os.Stderr, "  ghostpack -u target.com --vulnerable-only\n")
+		fmt.Fprintf(os.Stderr, "  ghostpack -f domains.txt --ecosystem npm,pypi\n")
 	}
 
 	flag.Parse()
 
-	// Input reading
-	var domains []string
+	registryURL = strings.TrimRight(*registry, "/")
+	schemePreference = *scheme
 
-	if *singleTarget != "" {
-		domains = append(domains, *singleTarget)
-	} else {
-		stat, _ := os.Stdin.Stat()
-		if (stat.Mode() & os.ModeCharDevice) != 0 {
-			flag.Usage()
-			os.Exit(0)
-		}
-
-		scanner := bufio.NewScanner(os.Stdin)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line != "" {
-				domains = append(domains, line)
-			}
-		}
-	}
-
+	domains := collectDomains(*singleTarget, *fileInput)
 	if len(domains) == 0 {
-		fmt.Println("No domains provided.")
+		fmt.Fprintln(os.Stderr, "No domains provided.")
 		os.Exit(1)
 	}
 
-	// Output styling
+	var outWriter *os.File
+	if *outputFile != "" {
+		f, err := os.Create(*outputFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
+			os.Exit(1)
+		}
+		defer f.Close()
+		outWriter = f
+	} else {
+		outWriter = os.Stdout
+	}
+
 	red := color.New(color.FgRed, color.Bold).SprintFunc()
 	green := color.New(color.FgGreen).SprintFunc()
 	yellow := color.New(color.FgYellow).SprintFunc()
 	cyan := color.New(color.FgCyan).SprintFunc()
 
-	fmt.Printf("GhostPack started. Scanning %d domains with %d workers...\n", len(domains), *concurrency)
+	var writer ResultWriter
+	switch {
+	case *jsonOutput:
+		writer = NewJSONWriter(outWriter, *vulnOnly)
+	case *jsonlOutput:
+		writer = NewJSONLWriter(outWriter, *vulnOnly)
+	case *csvOutput:
+		writer = NewCSVWriter(outWriter, *vulnOnly)
+	default:
+		writer = NewTextWriter(outWriter, *vulnOnly, red, green, yellow, cyan)
+	}
 
-	// HTTP Clients setup
+	// Build ecosystems
+	ecosystems := DefaultEcosystems()
+	if *ecosystemFlag != "" {
+		names := strings.Split(*ecosystemFlag, ",")
+		ecosystems = FilterEcosystems(ecosystems, names)
+		if len(ecosystems) == 0 {
+			fmt.Fprintf(os.Stderr, "No matching ecosystems for: %s\n", *ecosystemFlag)
+			os.Exit(1)
+		}
+	}
+
+	ecoNames := make([]string, len(ecosystems))
+	for i, e := range ecosystems {
+		ecoNames[i] = e.Name()
+	}
+	fmt.Fprintf(os.Stderr, "GhostPack started. Scanning %d domains with %d workers [%s]...\n",
+		len(domains), *concurrency, strings.Join(ecoNames, ", "))
+
 	baseTransport := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 	}
 
-	// Analysis Client (Clean)
+	if *proxyURL != "" {
+		pURL, err := url.Parse(*proxyURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid proxy URL: %v\n", err)
+			os.Exit(1)
+		}
+		baseTransport.Proxy = http.ProxyURL(pURL)
+	}
+
 	analysisClient := &http.Client{
-		Timeout:   10 * time.Second,
+		Timeout:   *timeout,
 		Transport: baseTransport,
 	}
 
-	// Scan Client (With Headers)
-	// Note: We need a fresh transport for headers that wraps the base transport
-	// But `TransportWithHeaders` wraps `http.RoundTripper`.
 	scanTransport := &TransportWithHeaders{
 		Wrapped: baseTransport,
 		Headers: headers,
 	}
 
 	scanClient := &http.Client{
-		Timeout:   10 * time.Second,
+		Timeout:   *timeout,
 		Transport: scanTransport,
 	}
 
-	// Logger
 	var log LogFunc
 	if *verbose {
 		log = func(format string, a ...interface{}) {
-			fmt.Printf(format+"\n", a...)
+			fmt.Fprintf(os.Stderr, format+"\n", a...)
 		}
 	}
 
-	// Worker Pool Implementation
+	var stats ScanStats
+	startTime := time.Now()
+
+	scanner := &Scanner{
+		Ecosystems:     ecosystems,
+		ScanClient:     scanClient,
+		AnalysisClient: analysisClient,
+		Log:            log,
+		RetryConfig:    DefaultRetryConfig,
+		Stats:          &stats,
+		Writer:         writer,
+	}
+
 	jobs := make(chan string, len(domains))
-	results := make(chan string, len(domains)) // Buffer to avoid blocking workers if writer is slow
 	var wg sync.WaitGroup
 
-	// Start Workers
 	for i := 0; i < *concurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for domain := range jobs {
-				output := processDomain(domain, scanClient, analysisClient, log, red, green, yellow, cyan)
-				if output != "" {
-					results <- output
-				}
+				scanner.ScanDomain(domain)
 			}
 		}()
 	}
 
-	// Start Writer (Single goroutine for thread-safe output)
-	done := make(chan struct{})
-	go func() {
-		for msg := range results {
-			fmt.Print(msg)
-		}
-		close(done)
-	}()
-
-	// Push jobs directly (since we have all domains in memory)
 	for _, d := range domains {
 		jobs <- d
 	}
 	close(jobs)
 
-	// Wait for workers
 	wg.Wait()
-	close(results)
+	writer.Flush()
 
-	// Wait for writer
-	<-done
+	elapsed := time.Since(startTime)
+	fmt.Fprintf(os.Stderr, "\nScan complete: %d domains scanned, %d files found, %d packages checked\n",
+		stats.Domains.Load(), stats.Files.Load(), stats.Packages.Load())
+	fmt.Fprintf(os.Stderr, "  VULNERABLE: %d | SAFE: %d | ERROR: %d\n",
+		stats.Vulnerable.Load(), stats.Safe.Load(), stats.Errors.Load())
+	fmt.Fprintf(os.Stderr, "  Duration: %s\n", elapsed.Round(time.Millisecond))
 }
 
-// TransportWithHeaders adds custom headers
+func collectDomains(singleTarget, fileInput string) []string {
+	var domains []string
+
+	if singleTarget != "" {
+		domains = append(domains, singleTarget)
+	}
+
+	if fileInput != "" {
+		f, err := os.Open(fileInput)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading file %s: %v\n", fileInput, err)
+			os.Exit(1)
+		}
+		defer f.Close()
+		s := bufio.NewScanner(f)
+		for s.Scan() {
+			line := strings.TrimSpace(s.Text())
+			if line != "" {
+				domains = append(domains, line)
+			}
+		}
+	}
+
+	if singleTarget == "" && fileInput == "" {
+		stat, _ := os.Stdin.Stat()
+		if (stat.Mode() & os.ModeCharDevice) != 0 {
+			flag.Usage()
+			os.Exit(0)
+		}
+		s := bufio.NewScanner(os.Stdin)
+		for s.Scan() {
+			line := strings.TrimSpace(s.Text())
+			if line != "" {
+				domains = append(domains, line)
+			}
+		}
+	}
+
+	return domains
+}
+
+type ScanStats struct {
+	Domains    atomic.Int64
+	Files      atomic.Int64
+	Packages   atomic.Int64
+	Vulnerable atomic.Int64
+	Safe       atomic.Int64
+	Errors     atomic.Int64
+}
+
+func (s *ScanStats) addDomain()     { s.Domains.Add(1) }
+func (s *ScanStats) addFiles(n int) { s.Files.Add(int64(n)) }
+func (s *ScanStats) addPackage(status string) {
+	s.Packages.Add(1)
+	switch status {
+	case "VULNERABLE":
+		s.Vulnerable.Add(1)
+	case "SAFE":
+		s.Safe.Add(1)
+	case "ERROR", "RATE_LIMITED", "SERVER_ERROR", "UNKNOWN":
+		s.Errors.Add(1)
+	}
+}
+
 type TransportWithHeaders struct {
 	Wrapped http.RoundTripper
 	Headers []string
@@ -179,66 +281,4 @@ func (t *TransportWithHeaders) RoundTrip(req *http.Request) (*http.Response, err
 	}
 
 	return t.Wrapped.RoundTrip(r2)
-}
-
-// processDomain now returns a string instead of printing directly
-func processDomain(domain string, scanClient, analysisClient *http.Client, log LogFunc, red, green, yellow, cyan func(a ...interface{}) string) string {
-	var sb strings.Builder
-
-	files, err := ProbeDomain(domain, scanClient, log)
-	if err != nil {
-		return ""
-	}
-
-	analyzedPackages := make(map[string]bool)
-
-	for _, file := range files {
-		var packages []string
-		var parseErr error
-
-		if file.Type == "json" {
-			packages, parseErr = ParsePackageJSON(file.Content)
-		} else if file.Type == "yarn" {
-			packages, parseErr = ParseYarnLock(file.Content)
-		}
-
-		if parseErr != nil {
-			continue
-		}
-
-		sb.WriteString(fmt.Sprintf("%s %s | Found %s\n", green("[FOUND]"), domain, file.URL))
-
-		for _, pkg := range packages {
-			if active, exists := analyzedPackages[pkg]; exists && active {
-				continue
-			}
-			analyzedPackages[pkg] = true
-
-			result := CheckPackage(analysisClient, pkg)
-
-			if result.Status == "VULNERABLE" {
-				prefix := ""
-				if result.IsScoped {
-					prefix = red("[!!! SCOPED !!!] ")
-				}
-				sb.WriteString(fmt.Sprintf("%s%s %s | %s | Package: %s\n",
-					prefix,
-					red("[VULNERABLE]"),
-					domain,
-					file.URL,
-					red(pkg),
-				))
-			} else if result.Status == "SAFE" {
-				if result.IsScoped {
-					sb.WriteString(fmt.Sprintf("%s %s | %s | Package: %s\n",
-						green("[SAFE]"),
-						domain,
-						file.URL,
-						pkg,
-					))
-				}
-			}
-		}
-	}
-	return sb.String()
 }
